@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Döviz Çevirici</title>
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Döviz">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root {
+    --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+    --border: #e2e8f0; --accent: #10b981; --warn: #f59e0b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8; --border: #334155; }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text);
+    min-height: 100vh; min-height: 100dvh;
+    padding: calc(env(safe-area-inset-top) + 20px) 16px calc(env(safe-area-inset-bottom) + 20px);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .wrap { max-width: 480px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  h1 { font-size: 22px; font-weight: 700; }
+  #refresh {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px 14px; font-size: 15px; cursor: pointer;
+  }
+  #refresh:active { transform: scale(.96); }
+  #refresh.spin span { display: inline-block; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .row {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 12px 14px; margin-bottom: 10px; transition: border-color .15s;
+  }
+  .row:focus-within { border-color: var(--accent); }
+  .cur { display: flex; align-items: center; gap: 8px; min-width: 92px; }
+  .flag { font-size: 28px; line-height: 1; }
+  .code { font-weight: 700; font-size: 17px; }
+  .name { font-size: 12px; color: var(--muted); }
+  input {
+    flex: 1; min-width: 0; text-align: right; font-size: 24px; font-weight: 600;
+    background: transparent; color: var(--text); border: none; outline: none;
+    font-variant-numeric: tabular-nums;
+  }
+  input::placeholder { color: var(--muted); opacity: .5; }
+  #status { margin-top: 14px; font-size: 13px; color: var(--muted); text-align: center; }
+  #status.off { color: var(--warn); }
+  #rates {
+    margin-top: 10px; font-size: 13px; color: var(--muted); text-align: center;
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Döviz Çevirici</h1>
+    <button id="refresh" aria-label="Kurları yenile"><span>↻</span> Yenile</button>
+  </header>
+  <div id="list"></div>
+  <div id="status">Kurlar yükleniyor…</div>
+  <div id="rates"></div>
+</div>
+
+<script>
+const CURRENCIES = [
+  { code: 'TRY', flag: '🇹🇷', name: 'Türk Lirası' },
+  { code: 'USD', flag: '🇺🇸', name: 'Dolar' },
+  { code: 'EUR', flag: '🇪🇺', name: 'Euro' },
+  { code: 'CNY', flag: '🇨🇳', name: 'Yuan (RMB)' },
+];
+const STORE_KEY = 'doviz_kurlar_v1';
+let rates = null;          // USD bazlı: { USD:1, TRY:.., EUR:.., CNY:.. }
+let lastEdited = 'TRY';
+let lastValue = 1000;
+
+const list = document.getElementById('list');
+const statusEl = document.getElementById('status');
+const ratesEl = document.getElementById('rates');
+const refreshBtn = document.getElementById('refresh');
+const inputs = {};
+
+// Satırları oluştur
+for (const c of CURRENCIES) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.innerHTML = `
+    <div class="cur"><span class="flag">${c.flag}</span>
+      <div><div class="code">${c.code}</div><div class="name">${c.name}</div></div></div>
+    <input type="text" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="${c.name}">`;
+  const input = row.querySelector('input');
+  input.addEventListener('input', () => onInput(c.code));
+  input.addEventListener('focus', () => input.select());
+  inputs[c.code] = input;
+  list.appendChild(row);
+}
+
+// "1.234,56" / "1234,56" / "1234.56" / "1.500" (binlik) hepsini anlar
+function parseNum(str) {
+  let s = String(str).replace(/\s/g, '');
+  if (!s) return NaN;
+  if (s.includes(',') && s.includes('.')) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (s.includes(',')) {
+    s = s.replace(',', '.');
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+    s = s.replace(/\./g, '');
+  }
+  return parseFloat(s);
+}
+
+const fmt = new Intl.NumberFormat('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtRate = new Intl.NumberFormat('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+function onInput(code) {
+  lastEdited = code;
+  const val = parseNum(inputs[code].value);
+  if (isNaN(val)) {
+    lastValue = NaN;
+    for (const c of CURRENCIES) if (c.code !== code) inputs[c.code].value = '';
+    return;
+  }
+  lastValue = val;
+  convert(code, val);
+}
+
+function convert(from, val) {
+  if (!rates) return;
+  const usd = val / rates[from];
+  for (const c of CURRENCIES) {
+    if (c.code === from) continue;
+    inputs[c.code].value = fmt.format(usd * rates[c.code]);
+  }
+}
+
+function showRates(data, offline) {
+  rates = data.rates;
+  const d = new Date(data.updated);
+  const t = d.toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  statusEl.className = offline ? 'off' : '';
+  statusEl.textContent = offline ? `Çevrimdışı – kayıtlı kurlar (${t})` : `Son güncelleme: ${t}`;
+  const tl = c => fmtRate.format(rates.TRY / rates[c]);
+  ratesEl.innerHTML = `<span>1 USD = ${tl('USD')} ₺</span><span>1 EUR = ${tl('EUR')} ₺</span><span>1 CNY = ${tl('CNY')} ₺</span>`;
+  if (!isNaN(lastValue)) {
+    if (!inputs[lastEdited].value) inputs[lastEdited].value = fmt.format(lastValue);
+    convert(lastEdited, lastValue);
+  }
+}
+
+async function fetchPrimary() {
+  const r = await fetch('https://open.er-api.com/v6/latest/USD', { cache: 'no-store' });
+  const j = await r.json();
+  if (j.result !== 'success') throw new Error('api');
+  const { TRY, EUR, CNY } = j.rates;
+  return { rates: { USD: 1, TRY, EUR, CNY }, updated: j.time_last_update_unix * 1000 };
+}
+
+async function fetchBackup() {
+  const r = await fetch('https://api.frankfurter.app/latest?from=USD&to=TRY,EUR,CNY', { cache: 'no-store' });
+  const j = await r.json();
+  const { TRY, EUR, CNY } = j.rates;
+  return { rates: { USD: 1, TRY, EUR, CNY }, updated: new Date(j.date + 'T16:00:00Z').getTime() };
+}
+
+async function loadRates() {
+  refreshBtn.classList.add('spin');
+  try {
+    let data;
+    try { data = await fetchPrimary(); } catch { data = await fetchBackup(); }
+    localStorage.setItem(STORE_KEY, JSON.stringify(data));
+    showRates(data, false);
+  } catch {
+    const saved = localStorage.getItem(STORE_KEY);
+    if (saved) showRates(JSON.parse(saved), true);
+    else { statusEl.className = 'off'; statusEl.textContent = 'Kurlar alınamadı. İnternet bağlantını kontrol et.'; }
+  } finally {
+    refreshBtn.classList.remove('spin');
+  }
+}
+
+refreshBtn.addEventListener('click', loadRates);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadRates(); });
+
+// Önce kayıtlı kurları anında göster, sonra güncelle
+const saved = localStorage.getItem(STORE_KEY);
+if (saved) showRates(JSON.parse(saved), false);
+inputs.TRY.value = fmt.format(lastValue);
+loadRates();
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('service-worker.js');
+</script>
+</body>
+</html>
